@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>푹잠 하차알람</title>
+<link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css">
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; font-family: -apple-system, sans-serif; }
+  body { background: #0f172a; color: #e2e8f0; }
+  header { padding: 14px; text-align: center; font-size: 20px; font-weight: bold; }
+  #map { height: 45vh; }
+  .panel { padding: 14px; display: flex; flex-direction: column; gap: 10px; }
+  .row { display: flex; gap: 8px; }
+  input, select, button { padding: 12px; border-radius: 10px; border: none; font-size: 15px; }
+  input { flex: 1; min-width: 0; }
+  select { background: white; color: #0f172a; }
+  button { background: #3b82f6; color: white; font-weight: bold; cursor: pointer; }
+  button.danger { background: #ef4444; }
+  button.gray { background: #475569; }
+  #status { background: #1e293b; padding: 14px; border-radius: 10px; text-align: center; }
+  #distance { font-size: 32px; font-weight: bold; color: #38bdf8; }
+  #presets button { background: #334155; font-size: 13px; padding: 8px 12px; }
+  #presets { display: flex; flex-wrap: wrap; gap: 6px; }
+  #searchResults { display: flex; flex-direction: column; gap: 6px; }
+  #searchResults button { background: #334155; text-align: left; font-weight: normal; font-size: 13px; }
+  .field-label { font-size: 13px; color: #94a3b8; }
+  #alarmOverlay {
+    display: none; position: fixed; inset: 0; background: #dc2626; z-index: 9999;
+    flex-direction: column; align-items: center; justify-content: center; gap: 20px;
+    animation: blink 0.8s infinite alternate;
+  }
+  #alarmOverlay h1 { font-size: 40px; color: white; }
+  #alarmOverlay button { font-size: 24px; padding: 20px 40px; background: white; color: #dc2626; }
+  @keyframes blink { from { background: #dc2626; } to { background: #7f1d1d; } }
+</style>
+</head>
+<body>
+<header>😴 푹잠 하차알람</header>
+<div id="map"></div>
+
+<div class="panel">
+  <div class="row">
+    <input id="searchInput" placeholder="목적지/도로명주소 검색 (예: 판교역, 세종대로 110)">
+    <button onclick="searchPlace()">검색</button>
+  </div>
+  <div id="searchResults" aria-live="polite"></div>
+  <p style="font-size:13px;color:#94a3b8">💡 도로명주소나 장소명을 검색하거나 지도를 탭해 목적지를 지정하세요</p>
+
+  <div class="row">
+    <select id="radius" aria-label="알람 반경">
+      <option value="300">300m</option>
+      <option value="500">500m</option>
+      <option value="1000" selected>1km</option>
+      <option value="2000">2km</option>
+      <option value="3000">3km</option>
+    </select>
+    <button class="gray" onclick="savePreset()">⭐ 저장</button>
+  </div>
+
+  <div>
+    <label class="field-label" for="alarmSound">알람 소리</label>
+    <select id="alarmSound" style="width:100%;margin-top:5px">
+      <option value="beep">삐삐 알림</option>
+      <option value="siren">사이렌</option>
+      <option value="bell">종소리</option>
+      <option value="melody">멜로디</option>
+      <option value="urgent">긴급 경보</option>
+      <option value="soft">부드러운 알림</option>
+    </select>
+  </div>
+
+  <div id="presets"></div>
+
+  <div id="status">
+    <div id="destName">목적지를 선택하세요</div>
+    <div id="distance">-</div>
+    <div id="info" style="font-size:13px;color:#94a3b8"></div>
+  </div>
+
+  <button id="startBtn" onclick="startTracking()">▶ 알람 시작 (이제 주무세요)</button>
+  <button id="stopBtn" class="danger" onclick="stopTracking()" style="display:none">■ 추적 중지</button>
+</div>
+
+<div id="alarmOverlay">
+  <h1>🚨 곧 도착!</h1>
+  <p style="color:white;font-size:20px">목적지 근처입니다. 내릴 준비하세요!</p>
+  <button onclick="dismissAlarm()">일어났어요</button>
+</div>
+
+<script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+<script>
+const map = L.map('map').setView([37.5665, 126.9780], 12);
+L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', {
+  attribution: '© OpenStreetMap'
+}).addTo(map);
+
+let dest = null, destMarker = null, radiusCircle = null, myMarker = null;
+let watchId = null, wakeLock = null, alarmFired = false;
+let audioCtx = null, alarmTimers = new Set();
+const soundProfiles = {
+  beep: { type: 'square', tones: [[880, 250], [660, 250]] },
+  siren: { type: 'sawtooth', tones: [[660, 350], [990, 350]] },
+  bell: { type: 'sine', tones: [[1047, 180], [1319, 350], [1047, 180]] },
+  melody: { type: 'triangle', tones: [[784, 180], [988, 180], [1175, 300]] },
+  urgent: { type: 'square', tones: [[1200, 120], [800, 120], [1200, 120], [800, 250]] },
+  soft: { type: 'sine', tones: [[523, 300], [659, 400]] }
+};
+
+function setDestination(lat, lng, name = '지정한 위치') {
+  dest = { lat, lng, name };
+  if (destMarker) map.removeLayer(destMarker);
+  if (radiusCircle) map.removeLayer(radiusCircle);
+  destMarker = L.marker([lat, lng]).addTo(map).bindPopup(name).openPopup();
+  radiusCircle = L.circle([lat, lng], {
+    radius: +document.getElementById('radius').value,
+    color: '#38bdf8', fillOpacity: 0.15
+  }).addTo(map);
+  document.getElementById('destName').textContent = '📍 ' + name;
+  map.setView([lat, lng], 14);
+  document.getElementById('searchResults').replaceChildren();
+}
+
+map.on('click', e => setDestination(e.latlng.lat, e.latlng.lng));
+document.getElementById('radius').addEventListener('change', () => {
+  if (dest) setDestination(dest.lat, dest.lng, dest.name);
+});
+document.getElementById('alarmSound').value = localStorage.getItem('alarmSound') || 'beep';
+document.getElementById('alarmSound').addEventListener('change', e => {
+  localStorage.setItem('alarmSound', e.target.value);
+});
+
+async function searchPlace() {
+  const q = document.getElementById('searchInput').value.trim();
+  const resultsBox = document.getElementById('searchResults');
+  if (!q) return;
+  resultsBox.textContent = '검색 중...';
+  try {
+    const url = new URL('https://nominatim.openstreetmap.org/search');
+    url.search = new URLSearchParams({
+      format: 'jsonv2',
+      countrycodes: 'kr',
+      'accept-language': 'ko',
+      addressdetails: '1',
+      limit: '5',
+      q
+    });
+    const res = await fetch(url);
+    if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    const data = await res.json();
+    resultsBox.replaceChildren();
+    if (data.length === 0) {
+      resultsBox.textContent = '검색 결과가 없어요. 주소를 확인하거나 지도를 직접 탭해 주세요.';
+      return;
+    }
+    data.forEach(place => {
+      const button = document.createElement('button');
+      button.type = 'button';
+      button.textContent = place.display_name;
+      button.onclick = () => setDestination(+place.lat, +place.lon, place.display_name);
+      resultsBox.appendChild(button);
+    });
+  } catch (error) {
+    resultsBox.textContent = '검색 중 오류가 발생했어요. 잠시 후 다시 시도해 주세요.';
+    console.error('장소 검색 실패:', error);
+  }
+}
+document.getElementById('searchInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter') searchPlace();
+});
+
+function getDistance(lat1, lon1, lat2, lon2) {
+  const R = 6371000, toRad = d => d * Math.PI / 180;
+  const dLat = toRad(lat2 - lat1), dLon = toRad(lon2 - lon1);
+  const a = Math.sin(dLat / 2) ** 2 +
+            Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(a));
+}
+
+async function startTracking() {
+  if (!dest) return alert('먼저 목적지를 선택해 주세요.');
+  if (!navigator.geolocation) return alert('이 브라우저는 위치 기능을 지원하지 않아요.');
+  if (watchId !== null) return;
+
+  const AudioContextClass = window.AudioContext || window.webkitAudioContext;
+  if (AudioContextClass) {
+    audioCtx = new AudioContextClass();
+    await audioCtx.resume();
+  }
+  try { wakeLock = await navigator.wakeLock?.request('screen'); } catch {}
+
+  alarmFired = false;
+  watchId = navigator.geolocation.watchPosition(onPosition, onError, {
+    enableHighAccuracy: true, maximumAge: 5000, timeout: 20000
+  });
+  document.getElementById('startBtn').style.display = 'none';
+  document.getElementById('stopBtn').style.display = 'block';
+  document.getElementById('info').textContent = '추적 중... 화면을 켜 둔 채로 주무세요 😴';
+}
+
+function stopTracking() {
+  if (watchId !== null) navigator.geolocation.clearWatch(watchId);
+  watchId = null;
+  wakeLock?.release();
+  wakeLock = null;
+  alarmTimers.forEach(clearTimeout);
+  alarmTimers.clear();
+  navigator.vibrate?.(0);
+  document.getElementById('alarmOverlay').style.display = 'none';
+  document.getElementById('startBtn').style.display = 'block';
+  document.getElementById('stopBtn').style.display = 'none';
+  document.getElementById('info').textContent = '추적이 중지되었어요.';
+  if (audioCtx) {
+    audioCtx.close();
+    audioCtx = null;
+  }
+}
+
+function onPosition(pos) {
+  const { latitude, longitude, accuracy } = pos.coords;
+  if (myMarker) myMarker.setLatLng([latitude, longitude]);
+  else myMarker = L.circleMarker([latitude, longitude], { radius: 8, color: '#f59e0b' }).addTo(map);
+  const d = getDistance(latitude, longitude, dest.lat, dest.lng);
+  const radius = +document.getElementById('radius').value;
+  document.getElementById('distance').textContent =
+    d >= 1000 ? (d / 1000).toFixed(2) + ' km' : Math.round(d) + ' m';
+  document.getElementById('info').textContent =
+    `GPS 정확도 ±${Math.round(accuracy)}m · ${new Date().toLocaleTimeString()}`;
+  if (d <= radius && !alarmFired) {
+    alarmFired = true;
+    fireAlarm();
+  }
+}
+
+function onError(err) {
+  document.getElementById('info').textContent = '⚠️ 위치 오류: ' + err.message;
+}
+
+function playTone(frequency, duration, type, volume) {
+  if (!audioCtx) return;
+  const oscillator = audioCtx.createOscillator();
+  const gain = audioCtx.createGain();
+  const now = audioCtx.currentTime;
+  oscillator.type = type;
+  oscillator.frequency.value = frequency;
+  gain.gain.setValueAtTime(0.001, now);
+  gain.gain.linearRampToValueAtTime(volume, now + 0.02);
+  gain.gain.setValueAtTime(volume, now + Math.max(0.03, duration / 1000 - 0.04));
+  gain.gain.linearRampToValueAtTime(0.001, now + duration / 1000);
+  oscillator.connect(gain).connect(audioCtx.destination);
+  oscillator.start(now);
+  oscillator.stop(now + duration / 1000);
+}
+
+function scheduleAlarm(callback, delay) {
+  const timer = setTimeout(() => {
+    alarmTimers.delete(timer);
+    callback();
+  }, delay);
+  alarmTimers.add(timer);
+}
+
+function fireAlarm() {
+  document.getElementById('alarmOverlay').style.display = 'flex';
+  const profile = soundProfiles[document.getElementById('alarmSound').value] || soundProfiles.beep;
+  let volume = 0.15;
+  const playCycle = () => {
+    let offset = 0;
+    profile.tones.forEach(([frequency, duration]) => {
+      scheduleAlarm(() => {
+        playTone(frequency, duration, profile.type, volume);
+        navigator.vibrate?.([250, 100, 250]);
+        volume = Math.min(volume + 0.04, 0.9);
+      }, offset);
+      offset += duration + 80;
+    });
+    scheduleAlarm(playCycle, offset + 350);
+  };
+  playCycle();
+}
+
+function dismissAlarm() {
+  stopTracking();
+}
+
+function savePreset() {
+  if (!dest) return alert('먼저 목적지를 선택해 주세요.');
+  const name = prompt('이름을 입력하세요 (예: 회사, 집)', dest.name);
+  if (!name) return;
+  const presets = JSON.parse(localStorage.getItem('presets') || '[]');
+  presets.push({ ...dest, name, radius: document.getElementById('radius').value });
+  localStorage.setItem('presets', JSON.stringify(presets));
+  renderPresets();
+}
+
+function renderPresets() {
+  const box = document.getElementById('presets');
+  const presets = JSON.parse(localStorage.getItem('presets') || '[]');
+  box.innerHTML = '';
+  presets.forEach((p, i) => {
+    const b = document.createElement('button');
+    b.textContent = '⭐ ' + p.name;
+    b.onclick = () => {
+      document.getElementById('radius').value = p.radius;
+      setDestination(p.lat, p.lng, p.name);
+    };
+    b.oncontextmenu = e => {
+      e.preventDefault();
+      if (confirm(`'${p.name}'을(를) 삭제할까요?`)) {
+        presets.splice(i, 1);
+        localStorage.setItem('presets', JSON.stringify(presets));
+        renderPresets();
+      }
+    };
+    box.appendChild(b);
+  });
+}
+renderPresets();
+</script>
+</body>
+</html>
