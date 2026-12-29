@@ -1,0 +1,8 @@
+{
+  "appId": "com.jonghoon555.sleepystopalarm",
+  "appName": "푹잠 하차알람",
+  "webDir": "dist",
+  "android": {
+    "useLegacyBridge": true
+  }
+}

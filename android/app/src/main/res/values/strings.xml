@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">푹잠 하차알람</string>
+    <string name="title_activity_main">푹잠 하차알람</string>
+    <string name="package_name">com.jonghoon555.sleepystopalarm</string>
+    <string name="custom_url_scheme">com.jonghoon555.sleepystopalarm</string>
+</resources>
